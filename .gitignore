@@ -1,0 +1,12 @@
+__pycache__/
+*.egg-info/
+.venv/
+dist/
+output/
+benchmarks/files/
+
+# 문서가 실수로 올라가지 않게 한다
+*.hwp
+*.hwpx
+!tests/fixtures/*.hwp
+!tests/fixtures/*.hwpx

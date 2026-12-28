@@ -1,0 +1,99 @@
+{
+ "machine": "Linux x86_64, Python 3.13.18",
+ "documents": 9,
+ "queries": 871,
+ "repeat": 15,
+ "methods": {
+  "hwp-rag": {
+   "convert_ms_per_document": 73.46694511111056,
+   "search_ms_per_query": 0.06240945924225046,
+   "search_range": [
+    0.061797677382319324,
+    0.06366996785303629
+   ],
+   "convert_range": [
+    72.6063665555551,
+    76.93726266666643
+   ],
+   "chunks": 311
+  },
+  "kordoc 자체 청크": {
+   "convert_ms_per_document": 100.9736338888888,
+   "search_ms_per_query": 0.06715662227324642,
+   "search_range": [
+    0.06666992307693789,
+    0.07262576349023687
+   ],
+   "convert_range": [
+    95.64214977777777,
+    125.55420155555557
+   ],
+   "chunks": 681
+  },
+  "kordoc + 일반 분할": {
+   "convert_ms_per_document": 92.6011761111115,
+   "search_ms_per_query": 0.037787219288184494,
+   "search_range": [
+    0.03712565442020499,
+    0.03894160505166958
+   ],
+   "convert_range": [
+    90.62566466666671,
+    108.07841100000084
+   ],
+   "chunks": 210
+  },
+  "unhwp + 일반 분할": {
+   "convert_ms_per_document": 8.939584333333528,
+   "search_ms_per_query": 0.04102243972446262,
+   "search_range": [
+    0.04067052927669935,
+    0.041264610792198585
+   ],
+   "convert_range": [
+    8.789048666666114,
+    9.05876033333344
+   ],
+   "chunks": 229
+  },
+  "rhwp-python + 일반 분할": {
+   "convert_ms_per_document": 31.758376777778114,
+   "search_ms_per_query": 0.04090514351320973,
+   "search_range": [
+    0.04048455568311455,
+    0.04184821699196677
+   ],
+   "convert_range": [
+    30.629798333333408,
+    36.16939977777791
+   ],
+   "chunks": 248
+  },
+  "syhwp + 일반 분할": {
+   "convert_ms_per_document": 26.58479488888885,
+   "search_ms_per_query": 0.037990453501730546,
+   "search_range": [
+    0.03729602066590319,
+    0.038228539609646686
+   ],
+   "convert_range": [
+    25.43237644444376,
+    28.803929222222436
+   ],
+   "chunks": 202
+  },
+  "hwpdown + 일반 분할": {
+   "convert_ms_per_document": 35.57714366666668,
+   "search_ms_per_query": 0.042099500574061595,
+   "search_range": [
+    0.04164046268656945,
+    0.04259528702639497
+   ],
+   "convert_range": [
+    34.0848082222212,
+    42.01813311111064
+   ],
+   "chunks": 250
+  }
+ }
+}

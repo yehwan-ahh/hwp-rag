@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hwp-rag"
+version = "0.1.0"
+description = "HWP/HWPX 문서를 근거를 추적할 수 있는 RAG 데이터로 변환 (HWP/HWPX to traceable RAG chunks)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["hwp", "hwpx", "hancom", "korean", "rag", "llm", "chunking", "document-parser"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Natural Language :: Korean",
+    "Programming Language :: Python :: 3",
+    "Topic :: Text Processing",
+]
+dependencies = ["unhwp>=0.26,<0.29", "olefile>=0.47"]
+
+[project.optional-dependencies]
+langchain = ["langchain-core"]
+test = ["pytest"]
+benchmark = ["rhwp-python==0.8.1", "syhwp==0.0.8", "hwpdown==0.2.0", "langchain-text-splitters", "matplotlib"]
+
+[project.scripts]
+hwp-rag = "hwp_rag.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/yehwan-ahh/hwp-rag"
+Issues = "https://github.com/yehwan-ahh/hwp-rag/issues"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hwp_rag"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

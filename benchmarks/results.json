@@ -1,0 +1,169 @@
+{
+ "documents": {
+  "hwpxlib_testFile_error_20230728_test.hwpx": 42,
+  "hwpxlib_testFile_error_20250808_2015년_12월_재난안전종합상황_분석_및_전망.hwpx": 1253,
+  "hwpxlib_testFile_error_20251107_test.hwpx": 53,
+  "hwpxlib_testFile_tool_textextractor_Table.hwpx": 12,
+  "hwp-parser-bench_corpus_synthetic_02_simple_table.hwpx": 12,
+  "hwp-parser-bench_corpus_synthetic_03_colspan_header.hwpx": 12,
+  "hwp-parser-bench_corpus_synthetic_04_rowspan_groups.hwpx": 8,
+  "hwp-parser-bench_corpus_synthetic_10_reading_order.hwpx": 3,
+  "hwp-parser-bench_corpus_synthetic_12_long_document.hwpx": 120
+ },
+ "numbers": 1515,
+ "tables": 68,
+ "methods": {
+  "hwp-rag": {
+   "together": {
+    "numbers": 0.9663366336633663,
+    "tables": 0.9453781512605043
+   },
+   "same_line": {
+    "numbers": 0.9557755775577558,
+    "tables": 0.8823529411764706
+   },
+   "search": {
+    "numbers": 0.7445544554455445,
+    "tables": 0.8266047965489554
+   },
+   "chunks": 311,
+   "median": 541,
+   "max": 924,
+   "over_1000": 0,
+   "characters": 165494
+  },
+  "hwp-rag 마크다운 + 일반 분할": {
+   "together": {
+    "numbers": 0.7676567656765677,
+    "tables": 0.894457148243913
+   },
+   "same_line": {
+    "numbers": 0.025082508250825083,
+    "tables": 0.021398080941943325
+   },
+   "search": {
+    "numbers": 0.691089108910891,
+    "tables": 0.8297794682448432
+   },
+   "chunks": 270,
+   "median": 715.0,
+   "max": 798,
+   "over_1000": 0,
+   "characters": 158298
+  },
+  "kordoc 자체 청크": {
+   "together": {
+    "numbers": 0.9663366336633663,
+    "tables": 0.9453781512605043
+   },
+   "same_line": {
+    "numbers": 0.025082508250825083,
+    "tables": 0.021398080941943325
+   },
+   "search": {
+    "numbers": 0.8158415841584158,
+    "tables": 0.9018356480462957
+   },
+   "chunks": 681,
+   "median": 116,
+   "max": 3934,
+   "over_1000": 30,
+   "characters": 149391
+  },
+  "kordoc + 일반 분할": {
+   "together": {
+    "numbers": 0.8138613861386138,
+    "tables": 0.907433204050851
+   },
+   "same_line": {
+    "numbers": 0.025082508250825083,
+    "tables": 0.021398080941943325
+   },
+   "search": {
+    "numbers": 0.7161716171617162,
+    "tables": 0.8260829431604504
+   },
+   "chunks": 210,
+   "median": 741.5,
+   "max": 798,
+   "over_1000": 0,
+   "characters": 127655
+  },
+  "unhwp + 일반 분할": {
+   "together": {
+    "numbers": 0.7881188118811882,
+    "tables": 0.9012586188321482
+   },
+   "same_line": {
+    "numbers": 0.023762376237623763,
+    "tables": 0.02120954398870049
+   },
+   "search": {
+    "numbers": 0.700990099009901,
+    "tables": 0.8303086731487467
+   },
+   "chunks": 229,
+   "median": 721,
+   "max": 798,
+   "over_1000": 0,
+   "characters": 137374
+  },
+  "rhwp-python + 일반 분할": {
+   "together": {
+    "numbers": 0.6125412541254125,
+    "tables": 0.8227061112906702
+   },
+   "same_line": {
+    "numbers": 0.023762376237623763,
+    "tables": 0.02120954398870049
+   },
+   "search": {
+    "numbers": 0.5465346534653466,
+    "tables": 0.7401543313311033
+   },
+   "chunks": 248,
+   "median": 729.5,
+   "max": 799,
+   "over_1000": 0,
+   "characters": 143116
+  },
+  "syhwp + 일반 분할": {
+   "together": {
+    "numbers": 0.8257425742574257,
+    "tables": 0.9355007319669949
+   },
+   "same_line": {
+    "numbers": 0.023762376237623763,
+    "tables": 0.02120954398870049
+   },
+   "search": {
+    "numbers": 0.732013201320132,
+    "tables": 0.8750755025803685
+   },
+   "chunks": 202,
+   "median": 727.0,
+   "max": 798,
+   "over_1000": 0,
+   "characters": 123434
+  },
+  "hwpdown + 일반 분할": {
+   "together": {
+    "numbers": 0.6785478547854785,
+    "tables": 0.8509244894539013
+   },
+   "same_line": {
+    "numbers": 0.023762376237623763,
+    "tables": 0.02120954398870049
+   },
+   "search": {
+    "numbers": 0.6184818481848184,
+    "tables": 0.7916731386403517
+   },
+   "chunks": 250,
+   "median": 705.0,
+   "max": 798,
+   "over_1000": 0,
+   "characters": 146795
+  }
+ }
+}
