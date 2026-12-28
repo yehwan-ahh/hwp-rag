@@ -18,7 +18,7 @@ from time import perf_counter
 
 from number_context import HERE, METHODS, bigrams, download, split, truth
 
-REPEAT = 15
+REPEAT = 5
 SKIP = "hwp-rag 마크다운 + 일반 분할"
 
 
@@ -60,7 +60,7 @@ def kordoc_times(files: list[Path]) -> dict:
 
 def main():
     files = [p for p in download() if truth(p)]
-    queries = sorted({f"{side} {head}" for p in files for _, _, side, head in truth(p)})
+    queries = sorted({f"{side} {head}" for p in files for _, _, side, head in truth(p)})[::4]      # 네 개마다 하나
     print(f"문서 {len(files)}개, 질문 {len(queries)}개, 반복 {REPEAT}회의 중앙값\n")
     result, node = {}, None
     for name, method in METHODS.items():
@@ -92,6 +92,12 @@ def main():
         r = result[name]
         print(f"{name:22} 변환 {r['convert_ms_per_document']:7.1f} ms/문서   검색 {r['search_ms_per_query']:.3f} ms/질문"
               f" ({rounds and min(rounds):.3f}~{max(rounds):.3f})   청크 {len(chunks)}개")
+    from hwp_rag import TableIndex, chunk, parse
+    tables = TableIndex([c for p in files for c in chunk(parse(p))])
+    sample = queries[::5]
+    rounds = [timed(lambda: [tables.search(q) for q in sample]) / len(sample) for _ in range(REPEAT)]
+    result["hwp-rag + TableIndex"] = {"search_ms_per_query": median(rounds), "search_range": [min(rounds), max(rounds)]}
+    print(f"{'hwp-rag + TableIndex':22} 검색 {median(rounds):.3f} ms/질문")
     machine = f"{platform.system()} {platform.machine()}, Python {platform.python_version()}"
     (HERE / "speed.json").write_text(json.dumps({"machine": machine, "documents": len(files), "queries": len(queries),
                                                  "repeat": REPEAT, "methods": result}, ensure_ascii=False, indent=1),

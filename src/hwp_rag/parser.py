@@ -13,6 +13,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from itertools import groupby
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -21,6 +22,7 @@ import unhwp
 
 PASS_COVERAGE = 0.95    # 원본 글자 보존율이 이보다 낮으면 보조 파서로 재시도
 MAX_CHARS = 800         # 청크 최대 글자 수 (제목 경로 제외)
+TABLE_HEADING = 40      # 표 청크 앞에 붙이는 제목의 최대 글자 수
 MIN_CHARS = 150         # 이보다 짧은 조각은 이웃 조각과 합친다
 SUFFIXES = {".hwp", ".hwpx"}
 # 한글 전용 문자(PUA)는 한글 밖에서 빈칸이나 네모로 보인다. 화면 모양이 확인된 기호만 표준 문자로 바꾼다.
@@ -82,6 +84,7 @@ class Chunk:
     section: str
     kind: str                   # text | table
     index: int
+    rows: int = 0               # 표 청크일 때 text 끝에서부터 몇 줄이 표의 행인지
 
 
 # ---------------------------------------------------------------- 1. 파서
@@ -691,6 +694,9 @@ def html_tables_to_markdown(text: str) -> str:
     return "".join(out)
 
 
+_NO_NAME = re.compile(r"[\W_]*(?:구\s*분|항\s*목|분\s*류)?[\W_]*")      # 뜻이 없는 행 머리글
+
+
 def merged_left(row: list[str]) -> list[bool]:
     """각 칸이 왼쪽 칸과 가로로 병합된 칸인지"""
     plain = [c.lstrip(MERGED) for c in row]
@@ -886,16 +892,31 @@ def numbers(doc: ParsedDoc) -> list[Number]:
     return found
 
 
+def _named_row(grid: _Grid, row: list[str]) -> str:
+    """칸마다 열 이름을 붙인 한 줄: '서울 | 2023년 [전입: 1,200 | 전출: 1,300] | 순이동: -100'
+
+    같은 말이 되풀이되면 검색이 흐려지므로, 여러 칸에 걸친 열 이름은 한 번만 쓰고 '구분'은 뺀다.
+    """
+    cells = [(grid.column(c), _cell_text(cell), c)
+             for c, (cell, merged) in enumerate(zip(row, merged_left(row))) if not merged and _cell_text(cell)]
+    parts = []
+    for name, group in groupby((x for x in cells if x[2] < grid.label), key=lambda x: x[0]):
+        text = " > ".join(dict.fromkeys(x[1] for x in group))
+        parts.append(text if _NO_NAME.fullmatch(name) else f"{name}: {text}")
+    for upper, group in groupby((x for x in cells if x[2] >= grid.label), key=lambda x: x[0].rpartition(" > ")[0]):
+        group = list(group)
+        if upper and len(group) > 1:
+            inner = " | ".join(f"{name.rpartition(' > ')[2]}: {text}" for name, text, _ in group)
+            parts.append(f"{upper} [{inner}]")
+        else:
+            parts += [f"{name}: {text}" if name else text for name, text, _ in group]
+    return " | ".join(parts)
+
+
 def _table_lines(grid: _Grid) -> tuple[list[str], list[str]]:
     """(청크마다 반복할 머리말, 행마다 한 줄)"""
     if grid.numeric:
-        # 칸마다 열 이름을 바로 붙인다: '구분: 강풍 | 계: 2,811 | 1월: 225'
-        names = [grid.column(c) for c in range(len(grid.rows[0]))]
-        lines = []
-        for row in grid.rows[grid.head:]:
-            cells = zip(names, map(_cell_text, row), merged_left(row))
-            lines.append(" | ".join(f"{name}: {x}" if name else x for name, x, m in cells if x and not m))
-        return grid.titles, lines
+        return grid.titles, [_named_row(grid, row) for row in grid.rows[grid.head:]]
     body = [["" if m else _cell_text(c) for c, m in zip(row, merged_left(row))] for row in grid.rows]
     if grid.form:
         return grid.titles, [" | ".join(filter(None, row)) for row in body]
@@ -909,10 +930,14 @@ def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS
     buffer: list[str] = []
     paths: list[list[str]] = []
 
-    def add(body: str, kind: str, path: list[str]):
-        section = " > ".join(path)
-        context = " > ".join(filter(None, [Path(doc.source).stem, section]))
-        chunks.append(Chunk(f"[{context}]\n{body}", doc.source, section, kind, len(chunks)))
+    def add(body: str, kind: str, path: list[str], rows: int = 0):
+        shown = path
+        if kind == "table":
+            # 표 청크에는 가장 가까운 제목만 짧게 붙인다. 전체 경로는 section에 있다.
+            lines = {_norm(x) for x in body.split("\n")[:3]}
+            shown = [h[:TABLE_HEADING] for h in path if _norm(h) not in lines][-1:]
+        context = " > ".join([Path(doc.source).stem, *filter(None, shown)])
+        chunks.append(Chunk(f"[{context}]\n{body}", doc.source, " > ".join(path), kind, len(chunks), rows))
 
     def flush():
         if buffer:
@@ -946,7 +971,8 @@ def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS
                     groups.append([])
                 if part:
                     groups[-1].append(part)
-        bodies = ["\n".join(prefix + g) for g in groups if g] or (["\n".join(prefix)] if prefix else [])
+        groups = [g for g in groups if g] or ([[]] if prefix else [])
+        bodies = ["\n".join(prefix + g) for g in groups]
         # 작은 표는 바로 앞 본문과 한 청크로 둔다
         if len(bodies) == 1 and sum(map(len, buffer)) + len(bodies[0]) <= max_chars:
             tail = "\n".join(grid.titles)
@@ -957,8 +983,8 @@ def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS
             paths.append(path)
             continue
         flush()
-        for body in bodies:
-            add(body, "table", path)
+        for body, group in zip(bodies, groups):
+            add(body, "table", path, len(group))
     flush()
     # 머리말에만 적힌 문서 이름이나 행사명도 검색되도록 첫 청크에 한 번 넣는다. 쪽 번호 같은 것은 뺀다
     body = _norm(doc.markdown)

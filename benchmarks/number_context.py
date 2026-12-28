@@ -10,6 +10,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 import zipfile
 from collections import Counter
@@ -27,18 +28,31 @@ SEP = "\x1f"
 
 # ---------------------------------------------------------------- 문서와 정답
 
-def download() -> list[Path]:
+def download(only: str | None = None) -> list[Path]:
+    """only: mixed(공개 저장소의 여러 문서) 또는 statistics(정부 통계 보도자료). 없으면 모두"""
     files = []
     for item in json.loads((HERE / "documents.json").read_text(encoding="utf-8")):
+        if only and item["set"] != only:
+            continue
         path = HERE / "files" / item["name"]
         if not path.exists():
             path.parent.mkdir(exist_ok=True)
-            with urllib.request.urlopen(item["url"]) as response:
-                path.write_bytes(response.read())
+            path.write_bytes(fetch(item["url"]))
         if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
             sys.exit(f"파일이 기준과 다릅니다: {path}")
         files.append(path)
     return files
+
+
+def fetch(url: str, tries: int = 8) -> bytes:
+    for left in reversed(range(tries)):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read()
+        except OSError:             # korea.kr은 연결이 자주 끊긴다
+            if not left:
+                raise
+            time.sleep(2)
 
 
 def local(node) -> str:
@@ -86,6 +100,30 @@ def truth(path: Path) -> list[tuple[int, str, str, str]]:
                         continue
                     if letters(head[3]) and letters(side[3]):
                         found.append((index, text, side[3], head[3]))
+    return found
+
+
+def titles(path: Path) -> dict[int, str]:
+    """표 번호마다 바로 앞에 나온 문단. 표 제목일 때가 많다. 단위나 자료 출처를 적은 줄은 건너뛴다."""
+    found, index, last = {}, 0, ""
+
+    def walk(node, take: bool):
+        nonlocal index, last
+        for c in node:
+            if local(c) == "tbl":
+                index += 1
+                found[index] = last
+                walk(c, int(c.get("rowCnt") or 0) <= 1)     # 한 줄짜리 표는 제목 상자로 본다
+                continue
+            if local(c) == "p" and take:
+                text = " ".join(own_text(c).split())
+                if len(re.findall(r"[^\W\d_]", text)) >= 4 and not re.match(r"[\W_]*(단위|자료|주\s*[\d:)])", text):
+                    last = text[:60]
+            walk(c, take)
+
+    with zipfile.ZipFile(path) as archive:
+        for name in sorted(n for n in archive.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)):
+            walk(ET.fromstring(archive.read(name)), True)
     return found
 
 
@@ -191,34 +229,47 @@ def bigrams(text: str) -> list[str]:
     return [w[i:i + 2] for w in re.findall(r"[가-힣]+|[A-Za-z]+|\d+", text) for i in range(max(1, len(w) - 1))]
 
 
-def search(chunks: list[str], answers) -> list[bool]:
-    """'행 이름 열 이름'으로 검색(BM25, 두 글자 단위)해 앞에서부터 BUDGET자까지 넘겼을 때, 셋 다 있는 청크가 드는지"""
-    prepared = [prepare(c) for c in chunks]
-    counts = [Counter(bigrams(c)) for c in chunks]
-    sizes = [sum(c.values()) for c in counts]
-    average, frequency = sum(sizes) / len(sizes), Counter(w for c in counts for w in c)
+class Ranking:
+    """모든 방법에 똑같이 쓰는 검색: 두 글자 단위 BM25"""
+
+    def __init__(self, chunks: list[str]):
+        self.chunks, self.postings = chunks, {}
+        counts = [Counter(bigrams(c)) for c in chunks]
+        average = sum(sum(c.values()) for c in counts) / len(counts)
+        for i, c in enumerate(counts):
+            size = sum(c.values()) / average
+            for word, n in c.items():
+                self.postings.setdefault(word, []).append((i, n * 2.2 / (n + 1.2 * (.25 + .75 * size))))
+        self.idf = {w: log(1 + (len(chunks) - len(p) + .5) / (len(p) + .5)) for w, p in self.postings.items()}
+
+    def order(self, query: str) -> list[int]:
+        points = [0.0] * len(self.chunks)
+        for word in set(bigrams(query)):
+            for i, value in self.postings.get(word, ()):
+                points[i] += self.idf[word] * value
+        return sorted(range(len(points)), key=lambda i: -points[i])
+
+    def search(self, query: str) -> list[str]:
+        """앞에서부터 BUDGET자까지. 한도를 넘는 청크는 남은 글자 수만큼만 넘긴다."""
+        picked, room = [], BUDGET
+        for i in self.order(query):
+            if room <= 0:
+                break
+            picked.append(self.chunks[i][:room])
+            room -= len(self.chunks[i])
+        return picked
+
+
+def search(retrieve, answers, title: dict[int, str] | None = None) -> list[bool]:
+    """'행 이름 열 이름'(title을 주면 앞에 표 제목을 붙임)으로 찾은 글에 값, 행 이름, 열 이름이 한 청크로 드는지"""
     found, cache = [], {}
-    for _, value, side, head in answers:
-        if (side, head) not in cache:
-            points = [0.0] * len(chunks)
-            for w in set(bigrams(f"{side} {head}")):
-                idf = log(1 + (len(chunks) - frequency[w] + .5) / (frequency[w] + .5))
-                for i, c in enumerate(counts):
-                    if w in c:
-                        points[i] += idf * c[w] * 2.2 / (c[w] + 1.2 * (.25 + .75 * sizes[i] / average))
-            picked, used = [], 0
-            for i in sorted(range(len(chunks)), key=lambda i: -points[i]):
-                room = BUDGET - used
-                if room <= 0:
-                    break
-                # 한도를 넘는 청크는 남은 글자 수만큼만 넘어간다
-                part = prepared[i] if len(chunks[i]) <= room else prepare(chunks[i][:room])
-                picked.append(part)
-                used += len(chunks[i])
-            cache[side, head] = picked
+    for index, value, side, head in answers:
+        query = " ".join(filter(None, [(title or {}).get(index), side, head]))
+        if query not in cache:
+            cache[query] = [prepare(c) for c in retrieve(query)]
         pattern = re.compile(r"(?<![\d.,])" + re.escape(value) + r"(?!\d|[.,]\d)")
         a, b = key(side), key(head)
-        found.append(any(a in k and b in k and pattern.search(t) for t, k in cache[side, head]))
+        found.append(any(a in k and b in k and pattern.search(t) for t, k in cache[query]))
     return found
 
 
@@ -230,35 +281,58 @@ def per_table(hits: list[bool], tables: list) -> float:
     return sum(sum(g) / len(g) for g in groups.values()) / len(groups)
 
 
-def main():
-    documents = [(p, truth(p)) for p in download()]
-    documents = [(p, t) for p, t in documents if t]
+def table_index(path):
+    """hwp-rag의 TableIndex: 표에서 관련된 행만 돌려준다"""
+    from hwp_rag import TableIndex, chunk, parse
+    index = TableIndex(chunk(parse(path), SIZE))
+    return lambda query: [c.text for c in index.search(query, BUDGET)]
+
+
+def evaluate(documents) -> dict:
     total = sum(len(t) for _, t in documents)
-    print(f"문서 {len(documents)}개, 표 {sum(len({a[0] for a in t}) for _, t in documents)}개, 숫자 {total}개\n")
     tables = [(p.name, a[0]) for p, t in documents for a in t]
-    result = {"documents": {p.name: len(t) for p, t in documents}, "numbers": total, "tables": len(set(tables)),
-              "methods": {}}
+    print(f"문서 {len(documents)}개, 표 {len(set(tables))}개, 숫자 {total}개")
+    title = {p: titles(p) for p, _ in documents}
+    both = lambda hits: {"numbers": sum(hits) / total, "tables": per_table(hits, tables)}
+    show = lambda row: "  ".join(f"{k} {v['numbers']:.1%}/{v['tables']:.1%}" for k, v in row.items() if isinstance(v, dict))
+    methods = {}
     for name, method in METHODS.items():
-        together, line, found, sizes = [], [], [], []
+        together, line, plain, titled, sizes = [], [], [], [], []
         try:
             for path, answers in documents:
                 chunks = method(path)
                 a, b = score(chunks, answers)
+                retrieve = Ranking(chunks).search
                 together += a
                 line += b
-                found += search(chunks, answers)
+                plain += search(retrieve, answers)
+                titled += search(retrieve, answers, title[path])
                 sizes += map(len, chunks)
         except (ImportError, FileNotFoundError) as error:
             print(f"{name}: 설치되지 않아 건너뜀 ({error})")
             continue
-        row = {k: {"numbers": sum(v) / total, "tables": per_table(v, tables)}
-               for k, v in (("together", together), ("same_line", line), ("search", found))}
+        row = methods[name] = {"together": both(together), "same_line": both(line),
+                               "search": both(plain), "search_title": both(titled)}
         row.update(chunks=len(sizes), median=median(sizes), max=max(sizes), over_1000=sum(s > 1000 for s in sizes),
                    characters=sum(sizes))
-        result["methods"][name] = row
-        cells = "  ".join(f"{k} {row[k]['numbers']:.1%}/{row[k]['tables']:.1%}" for k in ("together", "same_line", "search"))
-        print(f"{name:24} {cells}  청크 {len(sizes)}개, 중앙값 {row['median']:.0f}, 최대 {row['max']:,}, "
-              f"1,000자 초과 {row['over_1000']}, 전체 {row['characters']:,}자")
+        print(f"{name:24} {show(row)}  청크 {len(sizes)}개, 최대 {row['max']:,}, 전체 {row['characters']:,}자", flush=True)
+    plain, titled = [], []
+    for path, answers in documents:
+        retrieve = table_index(path)
+        plain += search(retrieve, answers)
+        titled += search(retrieve, answers, title[path])
+    methods["hwp-rag + TableIndex"] = {"search": both(plain), "search_title": both(titled)}
+    print(f"{'hwp-rag + TableIndex':24} {show(methods['hwp-rag + TableIndex'])}\n")
+    return {"documents": {p.name: len(t) for p, t in documents}, "numbers": total, "tables": len(set(tables)),
+            "methods": methods}
+
+
+def main():
+    result = {}
+    for kind in ("statistics", "mixed"):
+        documents = [(p, truth(p)) for p in download(kind)]
+        print(kind, end=": ")
+        result[kind] = evaluate([(p, t) for p, t in documents if t])
     (HERE / "results.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
 
 

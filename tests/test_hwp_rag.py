@@ -1,11 +1,12 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from hwp_rag import Unit, chunk, find_candidates, find_quote, numbers, parse
+from hwp_rag import Chunk, TableIndex, Unit, chunk, find_candidates, find_quote, numbers, parse
 from hwp_rag.cli import convert, main
-from hwp_rag.parser import _ITALIC, add_headings, parse_number, restore_symbols
+from hwp_rag.parser import _ITALIC, _named_row, add_headings, parse_number, read_grid, restore_symbols
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BOTH = pytest.mark.parametrize("suffix", ["hwp", "hwpx"])
@@ -35,7 +36,36 @@ def test_number_rows_carry_column_names(suffix):
     doc = parse(FIXTURES / f"03_colspan_header.{suffix}")
     text = "\n".join(c.text for c in chunk(doc))
     for n in numbers(doc):
-        assert any(n.row in line and f"{n.column}: {n.raw}" in line for line in text.splitlines())
+        upper, _, name = n.column.rpartition(" > ")
+        assert any(n.row in line and upper in line and f"{name}: {n.raw}" in line for line in text.splitlines())
+
+
+def test_row_format_does_not_repeat_names():
+    lines = ["| 구분 | 구분 | 2023년 | 2023년 | 순이동 |", "| --- | --- | --- | --- | --- |",
+             "| 구분 | 구분 | 전입 | 전출 | 순이동 |", "| 서울 | 남 | 1,200 | 1,300 | -100 |",
+             "| 서울 | 여 | 1,100 | 1,000 | 100 |"]
+    grid = replace(read_grid(lines, []), head=2, label=2)
+    assert _named_row(grid, grid.rows[-2]) == "서울 > 남 | 2023년 [전입: 1,200 | 전출: 1,300] | 순이동: -100"
+
+
+def test_table_chunk_rows_and_short_heading():
+    doc = parse(FIXTURES / "03_colspan_header.hwpx")
+    doc.marked = ("1. " + "긴 제목 " * 30 + "\n\n" + "본문 " * 300 + "\n\n" + doc.marked)
+    tables = [c for c in chunk(doc, max_chars=200) if c.kind == "table"]
+    assert tables
+    for c in tables:
+        assert 0 < c.rows < len(c.text.split("\n"))
+        assert len(c.text.split("\n")[0]) <= 2 + len("03_colspan_header > ") + 40
+
+
+def test_table_index_returns_only_related_rows():
+    table = Chunk("[통계]\n지역별 인구\n" + "\n".join(f"{x} | 인구: {i}00 | 세대: {i}0" for i, x in
+                  enumerate(["서울", "부산", "대구", "인천", "광주", "대전"], 1)), "a", "", "table", 0, rows=6)
+    text = Chunk("[통계]\n이 자료는 매월 발표한다.", "a", "", "text", 1)
+    found = TableIndex([table, text]).search("부산 인구", max_chars=45)
+    assert found[0].text.startswith("[통계]\n지역별 인구\n부산 | 인구: 200")
+    assert sum(len(c.text) for c in found) <= 45
+    assert TableIndex([]).search("부산") == [] and TableIndex([text]).search("없는말") == []
 
 
 def test_chunk_size():
