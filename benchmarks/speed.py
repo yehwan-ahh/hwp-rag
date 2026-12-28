@@ -92,12 +92,18 @@ def main():
         r = result[name]
         print(f"{name:22} 변환 {r['convert_ms_per_document']:7.1f} ms/문서   검색 {r['search_ms_per_query']:.3f} ms/질문"
               f" ({rounds and min(rounds):.3f}~{max(rounds):.3f})   청크 {len(chunks)}개")
-    from hwp_rag import TableIndex, chunk, parse
-    tables = TableIndex([c for p in files for c in chunk(parse(p))])
-    sample = queries[::5]
-    rounds = [timed(lambda: [tables.search(q) for q in sample]) / len(sample) for _ in range(REPEAT)]
-    result["hwp-rag + TableIndex"] = {"search_ms_per_query": median(rounds), "search_range": [min(rounds), max(rounds)]}
-    print(f"{'hwp-rag + TableIndex':22} 검색 {median(rounds):.3f} ms/질문")
+    # hwp-rag에 든 검색기(Rust). 청크가 달라서 생기는 차이를 볼 수 있게 kordoc 청크도 같은 검색기에 넣는다.
+    from hwp_rag import Chunk, Index as Builtin, chunk, parse
+    ours = Builtin([c for p in files for c in chunk(parse(p))])
+    runs = {"hwp-rag + 내장 search": lambda q: ours.search(q, 10),
+            "hwp-rag + 내장 search_rows": lambda q: ours.search_rows(q, 2400)}
+    if node:
+        theirs = Builtin([Chunk(t, "", "", "text", 0) for p in files for t in METHODS["kordoc 자체 청크"](p)])
+        runs["kordoc 청크 + hwp-rag 내장 search"] = lambda q: theirs.search(q, 10)
+    for name, run in runs.items():
+        rounds = [timed(lambda: [run(q) for q in queries]) / len(queries) for _ in range(REPEAT)]
+        result[name] = {"search_ms_per_query": median(rounds), "search_range": [min(rounds), max(rounds)]}
+        print(f"{name:32} 검색 {median(rounds):.3f} ms/질문")
     machine = f"{platform.system()} {platform.machine()}, Python {platform.python_version()}"
     (HERE / "speed.json").write_text(json.dumps({"machine": machine, "documents": len(files), "queries": len(queries),
                                                  "repeat": REPEAT, "methods": result}, ensure_ascii=False, indent=1),

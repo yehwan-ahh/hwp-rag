@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import tempfile
 import unicodedata
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from itertools import groupby
@@ -20,9 +22,18 @@ from xml.etree import ElementTree as ET
 import olefile
 import unhwp
 
+try:        # 무거운 부분을 맡는 Rust 확장. 없으면 아래 파이썬 코드가 같은 일을 한다.
+    if os.environ.get("HWP_RAG_PURE"):
+        raise ImportError
+    from . import _native
+except ImportError:
+    _native = None
+
 PASS_COVERAGE = 0.95    # 원본 글자 보존율이 이보다 낮으면 보조 파서로 재시도
 MAX_CHARS = 800         # 청크 최대 글자 수 (제목 경로 제외)
-TABLE_HEADING = 40      # 표 청크 앞에 붙이는 제목의 최대 글자 수
+TABLE_CHARS = 600       # 숫자 표 청크의 최대 글자 수
+TITLE_CHARS = 60        # 표 청크 앞에 붙이는 제목의 최대 글자 수
+NAME_CHARS = 20         # 청크 앞에 붙이는 문서 이름의 최대 글자 수
 MIN_CHARS = 150         # 이보다 짧은 조각은 이웃 조각과 합친다
 SUFFIXES = {".hwp", ".hwpx"}
 # 한글 전용 문자(PUA)는 한글 밖에서 빈칸이나 네모로 보인다. 화면 모양이 확인된 기호만 표준 문자로 바꾼다.
@@ -31,8 +42,13 @@ SYMBOLS = str.maketrans({
     "\U000f0854": "《", "\U000f0855": "》",
     **{chr(0xF02B1 + i): chr(0x2460 + i) for i in range(9)},      # 네모 숫자 1~9 -> ①~⑨
 })
+_SYMBOL = re.compile("[" + "".join(map(chr, SYMBOLS)) + "]")
 AUTO = "\u2063"          # 자동 번호의 내부 표시. 파서가 번호를 생략할 수 있어 보존율 계산에서 뺀다
 MERGED = "\u2060"        # 병합으로 채워진 칸의 내부 표시 (보이지 않는 문자, 저장할 때 제거)
+
+
+def _standard(text: str) -> str:
+    return text.translate(SYMBOLS) if _SYMBOL.search(text) else text        # 대부분 바꿀 것이 없다
 
 
 @dataclass
@@ -68,7 +84,7 @@ class ParsedDoc:
 
     @property
     def markdown(self) -> str:
-        return self.marked.replace(MERGED, "").translate(SYMBOLS)
+        return _standard(self.marked.replace(MERGED, ""))
 
     @property
     def status(self) -> str:
@@ -90,16 +106,18 @@ class Chunk:
 # ---------------------------------------------------------------- 1. 파서
 
 def _read_unhwp(path: Path) -> tuple[str, int]:
-    def render(mode: str):
-        return unhwp.RenderOptions(table_fallback=mode, escape_special_chars=False)
+    def render(mode: str) -> tuple[str, int]:
+        options = unhwp.RenderOptions(table_fallback=mode, escape_special_chars=False)
+        with unhwp.parse(path, render_options=options) as result:
+            if result.is_distribution:
+                raise ValueError("배포용 문서라 본문이 암호화되어 있음")
+            return result.markdown, result.image_count
 
     # repeat: 병합 셀의 값을 모든 칸에 채워, 행 하나만 떼어 읽어도 뜻이 통하게 함
-    with unhwp.parse(path, render_options=render("repeat")) as result:
-        if result.is_distribution:
-            raise ValueError("배포용 문서라 본문이 암호화되어 있음")
-        repeated, images = result.markdown, result.image_count
-    with unhwp.parse(path, render_options=render("markdown")) as result:
-        return mark_merged(result.markdown, repeated), images
+    with ThreadPoolExecutor(1) as pool:
+        plain = pool.submit(render, "markdown")
+        repeated, images = render("repeat")
+        return mark_merged(plain.result()[0], repeated), images
 
 
 def _read_kordoc(path: Path) -> tuple[str, int]:
@@ -128,14 +146,14 @@ def parse(path: str | Path) -> ParsedDoc:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(path)
-    units = _read_units(path)
-    reference = [p for u in units if u.kind != "header" 
-                 for p in (_norm(re.sub(f"{AUTO}.*?{AUTO}", "", x)) for x in u.parts) if len(p) >= 2]
-    reference = reference or preview_pieces(path)
+    with ThreadPoolExecutor(1) as pool:     # 기본 파서와 원본 읽기를 동시에
+        first = pool.submit(READERS[0][1], path)
+        units = _read_units(path)
+    reference = _reference([p for u in units if u.kind != "header" for p in u.parts]) or preview_pieces(path)
     best, notes = None, []
     for name, reader in READERS:
         try:
-            markdown, images = reader(path)
+            markdown, images = first.result() if reader is READERS[0][1] else reader(path)
         except Exception as error:      # 파서마다 예외 종류가 달라 모두 기록하고 다음으로
             notes.append(f"{name}: " + re.sub(r"^Failed to parse .*?\.hwpx?: ", "", str(error)))
             continue
@@ -169,6 +187,11 @@ def _norm(text: str) -> str:
     return re.sub(r"[\W_]+", "", text)
 
 
+def _reference(parts: list[str]) -> list[str]:
+    """보존율을 잴 원본 문단. 파서가 생략할 수 있는 자동 번호와 두 글자보다 짧은 문단은 뺀다."""
+    return [p for p in (_norm(re.sub(f"{AUTO}.*?{AUTO}", "", x)) for x in parts) if len(p) >= 2]
+
+
 def coverage(reference: list[str], markdown: str) -> float | None:
     """원본 문단 중 결과에 그대로 들어 있는 비율 (글자 수로 가중)"""
     if not reference:
@@ -187,9 +210,9 @@ def source_units(path: str | Path) -> list[Unit]:
 
 def _standard_symbols(units: list[Unit]) -> list[Unit]:
     for unit in units:
-        unit.text = unit.text.translate(SYMBOLS)
-        unit.parts = [p.translate(SYMBOLS) for p in unit.parts]
-        unit.headings = [t.translate(SYMBOLS) for t in unit.headings]
+        unit.text = _standard(unit.text)
+        unit.parts = [_standard(p) for p in unit.parts]
+        unit.headings = [_standard(t) for t in unit.headings]
     return units
 
 
@@ -281,7 +304,14 @@ _SPACES = {"lineBreak": "\n", "tab": "\t", "nbSpace": " ", "fwSpace": " ", "hyph
 _CONTAINERS = {"tbl": "table", "footNote": "note", "endNote": "note", "header": "header", "footer": "header"}
 
 
+def _native_units(found) -> list[Unit]:
+    return [Unit(section, kind, "\n".join(parts).replace(AUTO, ""), parts, numbers)
+            for section, kind, numbers, parts in found]
+
+
 def _hwpx_units(path) -> list[Unit]:
+    if _native:
+        return _native_units(_native.hwpx_units(str(path)))
     units = []
     with zipfile.ZipFile(path) as archive:
         names = [n for n in archive.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)]
@@ -352,8 +382,11 @@ def _hwp_units(path) -> list[Unit]:
             return []
         names = [e for e in ole.listdir() if e[0] == "BodyText"]
         for entry in sorted(names, key=lambda e: int(re.search(r"\d+", e[1])[0])):
-            data = ole.openstream(entry).read()
-            out = _Collector(int(re.search(r"\d+", entry[1])[0]))
+            data, section = ole.openstream(entry).read(), int(re.search(r"\d+", entry[1])[0])
+            if _native:
+                units += _native_units(_native.hwp_section(section, data, bool(flags & 1)))
+                continue
+            out = _Collector(section)
             for record in _hwp_tree(zlib.decompress(data, -15) if flags & 1 else data):
                 if record[0] == 66:
                     _hwp_paragraph(record, out, None)
@@ -497,14 +530,19 @@ def add_numbers(units: list[Unit], marked: str) -> list[Unit]:
     return units
 
 
+_BULLETS = "□■○●◦•∙·▪▫◇◆◈❍▶▷▸►☞✓✔★☆" + "".join(map(chr, SYMBOLS))
+
+
 def restore_symbols(marked: str, units: list[Unit]) -> str:
     """파서가 '-'로 바꾸거나 지운 줄머리 기호(□ ■ ○ • 등)를 원문대로 되돌린다."""
+    if _native:
+        return _native.restore_symbols(marked, [p for u in units for p in u.parts], _BULLETS)
     symbols: dict[str, str] = {}
     for part in (line for u in units for p in u.parts for line in p.replace(AUTO, "").splitlines()):
         key = _norm(part)
         if len(re.findall(r"[^\W\d_]", key)) < 2:       # '△5.6', '-3' 같은 수치는 건드리지 않음
             continue
-        found = re.match(rf"\s*([□■○●◦•∙·▪▫◇◆◈❍▶▷▸►☞✓✔★☆{''.join(map(chr, SYMBOLS))}]+)\s*(?=\S)", part)
+        found = re.match(rf"\s*([{_BULLETS}]+)\s*(?=\S)", part)
         symbol = found[1] if found else ""
         if symbols.setdefault(key, symbol) != symbol:   # 기호가 있는 것과 없는 것이 섞이면 그대로 둔다
             symbols[key] = ""
@@ -782,6 +820,10 @@ def parse_number(text: str) -> tuple[float | int | None, str] | None:
     return (-value if sign and sign != "+" else value), unit or ""
 
 
+def is_number(text: str) -> bool:
+    return parse_number(text) is not None
+
+
 @dataclass
 class _Grid:
     """머리글과 행 이름을 구분해 놓은 표"""
@@ -822,12 +864,12 @@ def read_grid(lines: list[str], before: list[str]) -> _Grid:
     if body and not form and len(rows[0]) > 1:
         def share(c):
             cells = [x for x in (_cell_text(row[c]) for row in body) if x and x != "-"]
-            return sum(parse_number(x) is not None for x in cells) / len(cells) if cells else 0
+            return sum(map(is_number, cells)) / len(cells) if cells else 0
         shares = [share(c) for c in range(len(rows[0]))]
         # 왼쪽부터 숫자가 아닌 칸을 행 이름으로 본다. 첫 칸은 연도처럼 숫자여도 행 이름이다.
         label = next((c for c in range(1, len(shares)) if shares[c] >= 0.5), 0)
         # 머리글이 숫자뿐이면(머리글 없는 표) 이름을 붙일 수 없으므로 제외
-        named = sum(parse_number(_cell_text(x)) is None for x in rows[0]) if head else 0
+        named = sum(not is_number(_cell_text(x)) for x in rows[0]) if head else 0
         numeric = label > 0 and named > 0 and sum(x >= 0.5 for x in shares[1:]) / (len(shares) - 1) >= 0.3
     return _Grid(titles, rows, head, label or 1, form, numeric, top)
 
@@ -852,13 +894,13 @@ def _blocks(doc: ParsedDoc):
         blocks.append((lines, table))
     before: list[str] = []
     for (lines, table), unit in zip(blocks, add_headings(units)):
-        path = [h.translate(SYMBOLS) for h in unit.headings]
+        path = [_standard(h) for h in unit.headings]
         if table:
-            grid = read_grid([x.translate(SYMBOLS) for x in lines], before)
+            grid = read_grid([_standard(x) for x in lines], before)
             before = []
             yield path, None, grid
         else:
-            text = unit.text.translate(SYMBOLS)
+            text = _standard(unit.text)
             before.append(" ".join(text.split()))
             yield path, text, None
 
@@ -892,13 +934,14 @@ def numbers(doc: ParsedDoc) -> list[Number]:
     return found
 
 
-def _named_row(grid: _Grid, row: list[str]) -> str:
+def _named_row(grid: _Grid, row: list[str], names: list[str]) -> str:
     """칸마다 열 이름을 붙인 한 줄: '서울 | 2023년 [전입: 1,200 | 전출: 1,300] | 순이동: -100'
 
     같은 말이 되풀이되면 검색이 흐려지므로, 여러 칸에 걸친 열 이름은 한 번만 쓰고 '구분'은 뺀다.
     """
-    cells = [(grid.column(c), _cell_text(cell), c)
-             for c, (cell, merged) in enumerate(zip(row, merged_left(row))) if not merged and _cell_text(cell)]
+    texts = map(_cell_text, row)
+    cells = [(name, text, c) for c, (name, text, merged) in enumerate(zip(names, texts, merged_left(row)))
+             if text and not merged]
     parts = []
     for name, group in groupby((x for x in cells if x[2] < grid.label), key=lambda x: x[0]):
         text = " > ".join(dict.fromkeys(x[1] for x in group))
@@ -916,7 +959,8 @@ def _named_row(grid: _Grid, row: list[str]) -> str:
 def _table_lines(grid: _Grid) -> tuple[list[str], list[str]]:
     """(청크마다 반복할 머리말, 행마다 한 줄)"""
     if grid.numeric:
-        return grid.titles, [_named_row(grid, row) for row in grid.rows[grid.head:]]
+        names = [grid.column(c) for c in range(len(grid.rows[0]))]
+        return grid.titles, [_named_row(grid, row, names) for row in grid.rows[grid.head:]]
     body = [["" if m else _cell_text(c) for c, m in zip(row, merged_left(row))] for row in grid.rows]
     if grid.form:
         return grid.titles, [" | ".join(filter(None, row)) for row in body]
@@ -925,7 +969,22 @@ def _table_lines(grid: _Grid) -> tuple[list[str], list[str]]:
     return grid.titles + head, [markdown_row(row) for row in body[grid.head:]]
 
 
-def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS) -> list[Chunk]:
+def short_name(source: str) -> str:
+    """파일 이름에서 날짜, 번호, 괄호를 뺀 짧은 문서 이름: '1214(15조간) 2026년 11월 수출입 동향' -> '수출입 동향'
+
+    모든 청크에 들어가므로 길면 자리를 차지하고, 날짜는 질문 속 날짜와 엉뚱하게 맞는다. 전체 이름은 source에 있다.
+    """
+    stem = Path(source).stem
+    name = re.sub(r"\([^)]*\)|\[[^\]]*\]|['’]?\d[\d.\-~]*\s*(?:년도?|월|일|분기)?|보도\s*자료", " ", stem)
+    name = " ".join(re.sub(r"[\W_]+", " ", name).split())
+    return (name if len(name) >= 2 else stem)[:NAME_CHARS].strip()
+
+
+def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS,
+          table_chars: int = TABLE_CHARS) -> list[Chunk]:
+    """본문은 max_chars자까지 모으고, 숫자 표는 table_chars자 안에서 따로 둔다."""
+    table_chars = min(table_chars, max_chars)
+    name, last = short_name(doc.source), ""
     chunks: list[Chunk] = []
     buffer: list[str] = []
     paths: list[list[str]] = []
@@ -935,8 +994,8 @@ def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS
         if kind == "table":
             # 표 청크에는 가장 가까운 제목만 짧게 붙인다. 전체 경로는 section에 있다.
             lines = {_norm(x) for x in body.split("\n")[:3]}
-            shown = [h[:TABLE_HEADING] for h in path if _norm(h) not in lines][-1:]
-        context = " > ".join([Path(doc.source).stem, *filter(None, shown)])
+            shown = [h[:TITLE_CHARS] for h in path if _norm(h) not in lines][-1:]
+        context = " > ".join([name, *filter(None, shown)])
         chunks.append(Chunk(f"[{context}]\n{body}", doc.source, " > ".join(path), kind, len(chunks), rows))
 
     def flush():
@@ -950,6 +1009,7 @@ def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS
 
     for path, text, grid in _blocks(doc):
         if grid is None:
+            last = " ".join(text.split())
             size = sum(map(len, buffer))
             # 새 제목 아래로 넘어갔고 이미 충분히 길면 끊는다. 짧으면 이어 붙인다.
             if buffer and size >= min_chars and path != paths[-1] and len(path) <= len(paths[-1]):
@@ -960,10 +1020,14 @@ def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS
                 buffer.append(part)
                 paths.append(path)
             continue
+        limit = table_chars if grid.numeric else max_chars
         prefix, lines = _table_lines(grid)
-        if sum(map(len, prefix)) > max_chars * 0.6:     # 머리글 자체가 긴 표는 본문처럼 나눈다
+        if not grid.titles and last:        # 표 제목으로 보기에는 긴 앞 문장
+            prefix = [last[-TITLE_CHARS:], *prefix]
+        last = ""
+        if sum(map(len, prefix)) > limit * 0.6:     # 머리글 자체가 긴 표는 본문처럼 나눈다
             prefix, lines = [], prefix + lines
-        room = max_chars - sum(map(len, prefix))
+        room = limit - sum(map(len, prefix))
         groups: list[list[str]] = [[]]
         for line in lines:
             for part in split_long(line, room) if len(line) > room else [line]:
@@ -973,12 +1037,13 @@ def chunk(doc: ParsedDoc, max_chars: int = MAX_CHARS, min_chars: int = MIN_CHARS
                     groups[-1].append(part)
         groups = [g for g in groups if g] or ([[]] if prefix else [])
         bodies = ["\n".join(prefix + g) for g in groups]
-        # 작은 표는 바로 앞 본문과 한 청크로 둔다
-        if len(bodies) == 1 and sum(map(len, buffer)) + len(bodies[0]) <= max_chars:
-            tail = "\n".join(grid.titles)
-            if buffer and tail and buffer[-1].split() == tail.split():
-                buffer.pop()            # 표 제목이 두 번 나오지 않게
-                paths.pop()
+        tail = "\n".join(grid.titles)
+        # 작은 서식이나 글 표는 바로 앞 본문과 한 청크로 둔다. 숫자 표는 검색이 흐려지지 않게 따로 둔다.
+        together = not grid.numeric and len(bodies) == 1 and sum(map(len, buffer)) + len(bodies[0]) <= max_chars
+        if (together or grid.numeric) and buffer and tail and buffer[-1].split() == tail.split():
+            buffer.pop()                    # 표 제목이 두 번 나오지 않게
+            paths.pop()
+        if together:
             buffer.append(bodies[0])
             paths.append(path)
             continue
@@ -1010,3 +1075,9 @@ def find_files(inputs: list[str]) -> list[Path]:
         files += [f for f in found if item.is_file() or
                   (f.suffix.lower() in SUFFIXES and not f.name.startswith("~"))]
     return files
+
+
+if _native:
+    _norm, _reference, coverage = _native.norm, _native.reference, _native.coverage
+    split_row, _cell_text, mark_merged = _native.split_row, _native.cell_text, _native.mark_merged
+    is_number = _native.is_number

@@ -1,0 +1,5 @@
+graft rust
+prune rust/target
+graft tests
+include CHANGELOG.md
+global-exclude *.so *.pyd __pycache__/*

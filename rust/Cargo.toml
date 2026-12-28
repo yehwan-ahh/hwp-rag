@@ -1,0 +1,23 @@
+[package]
+name = "hwp-rag-native"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py310"] }
+flate2 = "1"
+memchr = "2"
+regex = "1"
+roxmltree = "0.21"
+unicode-general-category = "1"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

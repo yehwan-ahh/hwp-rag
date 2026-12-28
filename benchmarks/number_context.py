@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import subprocess
 import sys
@@ -24,19 +25,20 @@ SIZE = 800
 BUDGET = 2400       # 검색해서 LLM에 넘기는 글자 수
 NUMBER = re.compile(r"[△▲+\-−]?\d[\d,]*(?:\.\d+)?%?")
 SEP = "\x1f"
+SETS = {"statistics": "통계 보도자료", "releases": "그 밖의 보도자료", "mixed": "공개 저장소 문서"}
 
 
 # ---------------------------------------------------------------- 문서와 정답
 
 def download(only: str | None = None) -> list[Path]:
-    """only: mixed(공개 저장소의 여러 문서) 또는 statistics(정부 통계 보도자료). 없으면 모두"""
+    """only: SETS 가운데 하나. 없으면 모두"""
     files = []
     for item in json.loads((HERE / "documents.json").read_text(encoding="utf-8")):
         if only and item["set"] != only:
             continue
-        path = HERE / "files" / item["name"]
+        path = HERE / "files" / item["sha256"][:8] / item["name"]
         if not path.exists():
-            path.parent.mkdir(exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(fetch(item["url"]))
         if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
             sys.exit(f"파일이 기준과 다릅니다: {path}")
@@ -64,12 +66,12 @@ def child(node, name):
 
 
 def own_text(node) -> str:
-    """칸의 글자. 안에 든 표와 각주는 뺀다."""
+    """칸의 글자. 안에 든 표, 각주, 메모는 뺀다."""
     out = []
     for c in node:
         if local(c) == "t":
             out.append("".join(c.itertext()))
-        elif local(c) not in ("tbl", "footNote", "endNote"):
+        elif local(c) not in ("tbl", "footNote", "endNote", "fieldBegin", "hiddenComment"):
             out.append(own_text(c))
     return " ".join(filter(None, out))
 
@@ -281,23 +283,44 @@ def per_table(hits: list[bool], tables: list) -> float:
     return sum(sum(g) / len(g) for g in groups.values()) / len(groups)
 
 
-def table_index(path):
-    """hwp-rag의 TableIndex: 표에서 관련된 행만 돌려준다"""
-    from hwp_rag import TableIndex, chunk, parse
-    index = TableIndex(chunk(parse(path), SIZE))
-    return lambda query: [c.text for c in index.search(query, BUDGET)]
+def search_all(chunks: list[list[str]], documents, title) -> tuple[list[bool], list]:
+    """묶음의 모든 문서를 색인 하나에 넣고 '표 제목 행 이름 열 이름'으로 찾는다. 다른 문서의 청크도 글자 수를 차지한다."""
+    owner = [i for i, c in enumerate(chunks) for _ in c]
+    ranking = Ranking([c for d in chunks for c in d])
+    hits, tables = [], []
+    for i, (path, answers) in enumerate(documents):
+        def retrieve(query):
+            picked, room = [], BUDGET
+            for n in ranking.order(query):
+                if room <= 0:
+                    break
+                if owner[n] == i:
+                    picked.append(ranking.chunks[n][:room])
+                room -= len(ranking.chunks[n])
+            return picked
+        sample = random.Random(i).sample(answers, min(len(answers), 150))       # 문서마다 최대 150개
+        hits += search(retrieve, sample, title[path])
+        tables += [(path, a[0]) for a in sample]
+    return hits, tables
+
+
+def row_index(path):
+    """hwp-rag의 Index.search_rows: 표에서 관련된 행만 돌려준다"""
+    from hwp_rag import Index, chunk, parse
+    index = Index(chunk(parse(path), SIZE))
+    return lambda query: [c.text for c in index.search_rows(query, BUDGET)]
 
 
 def evaluate(documents) -> dict:
     total = sum(len(t) for _, t in documents)
-    tables = [(p.name, a[0]) for p, t in documents for a in t]
+    tables = [(p, a[0]) for p, t in documents for a in t]
     print(f"문서 {len(documents)}개, 표 {len(set(tables))}개, 숫자 {total}개")
     title = {p: titles(p) for p, _ in documents}
     both = lambda hits: {"numbers": sum(hits) / total, "tables": per_table(hits, tables)}
     show = lambda row: "  ".join(f"{k} {v['numbers']:.1%}/{v['tables']:.1%}" for k, v in row.items() if isinstance(v, dict))
     methods = {}
     for name, method in METHODS.items():
-        together, line, plain, titled, sizes = [], [], [], [], []
+        together, line, plain, titled, sizes, every = [], [], [], [], [], []
         try:
             for path, answers in documents:
                 chunks = method(path)
@@ -308,28 +331,31 @@ def evaluate(documents) -> dict:
                 plain += search(retrieve, answers)
                 titled += search(retrieve, answers, title[path])
                 sizes += map(len, chunks)
+                every.append(chunks)
         except (ImportError, FileNotFoundError) as error:
             print(f"{name}: 설치되지 않아 건너뜀 ({error})")
             continue
         row = methods[name] = {"together": both(together), "same_line": both(line),
                                "search": both(plain), "search_title": both(titled)}
+        hits, sampled = search_all(every, documents, title)
+        row["search_all"] = {"numbers": sum(hits) / len(hits), "tables": per_table(hits, sampled)}
         row.update(chunks=len(sizes), median=median(sizes), max=max(sizes), over_1000=sum(s > 1000 for s in sizes),
                    characters=sum(sizes))
         print(f"{name:24} {show(row)}  청크 {len(sizes)}개, 최대 {row['max']:,}, 전체 {row['characters']:,}자", flush=True)
     plain, titled = [], []
     for path, answers in documents:
-        retrieve = table_index(path)
+        retrieve = row_index(path)
         plain += search(retrieve, answers)
         titled += search(retrieve, answers, title[path])
-    methods["hwp-rag + TableIndex"] = {"search": both(plain), "search_title": both(titled)}
-    print(f"{'hwp-rag + TableIndex':24} {show(methods['hwp-rag + TableIndex'])}\n")
-    return {"documents": {p.name: len(t) for p, t in documents}, "numbers": total, "tables": len(set(tables)),
+    methods["hwp-rag + search_rows"] = {"search": both(plain), "search_title": both(titled)}
+    print(f"{'hwp-rag + search_rows':24} {show(methods['hwp-rag + search_rows'])}\n")
+    return {"documents": {f"{p.parent.name}/{p.name}": len(t) for p, t in documents}, "numbers": total, "tables": len(set(tables)),
             "methods": methods}
 
 
 def main():
     result = {}
-    for kind in ("statistics", "mixed"):
+    for kind in SETS:
         documents = [(p, truth(p)) for p in download(kind)]
         print(kind, end=": ")
         result[kind] = evaluate([(p, t) for p, t in documents if t])

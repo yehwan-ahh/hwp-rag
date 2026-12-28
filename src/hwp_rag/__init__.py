@@ -5,8 +5,8 @@
 from .candidates import Candidate, find_candidates
 from .parser import (Chunk, Match, Number, ParsedDoc, Unit, chunk, find_quote, numbers, parse,
                      source_units, to_langchain)
-from .search import TableIndex
+from .search import Index
 
-__version__ = "0.2.0"
-__all__ = ["Candidate", "Chunk", "Match", "Number", "ParsedDoc", "TableIndex", "Unit", "chunk", "find_candidates",
+__version__ = "0.3.0"
+__all__ = ["Candidate", "Chunk", "Index", "Match", "Number", "ParsedDoc", "Unit", "chunk", "find_candidates",
            "find_quote", "numbers", "parse", "source_units", "to_langchain"]

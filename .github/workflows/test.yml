@@ -10,11 +10,30 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.10", "3.13"]
     runs-on: ${{ matrix.os }}
+    env:
+      HWP_RAG_NEEDS_RUST: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e ".[test]"
+      - run: pip install build
+      - run: python -m build --wheel
+      - run: pip install hwp-rag --find-links dist --no-index --no-deps
+      - run: pip install "unhwp>=0.26,<0.29" "olefile>=0.47" pytest
       - run: pytest
       - run: hwp-rag tests/fixtures -o output --candidates
+      # Python 3.10 이상 어디서나 쓰는 파일이라 하나씩만 올린다
+      - if: matrix.python == '3.10'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+  without-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: rm -rf ~/.cargo/bin && pip install ".[test]" && pytest

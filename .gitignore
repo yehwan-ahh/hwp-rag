@@ -10,3 +10,8 @@ benchmarks/files/
 *.hwpx
 !tests/fixtures/*.hwp
 !tests/fixtures/*.hwpx
+
+# Rust
+rust/target/
+*.so
+*.pyd
